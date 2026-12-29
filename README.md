@@ -97,6 +97,7 @@ task release:dry-run
 | Local parity | Taskfile orchestrating lint, scans, fixture tests, contract tests, and dry-runs | [Taskfile.yml](Taskfile.yml) |
 | Adoption | Copy-ready caller workflows and semantic-release config | [templates/](templates/) |
 | Self-CI | Validates this repository with actionlint, Gitleaks, Trivy, Fastlane tests, and dry-runs | [ci.yml](.github/workflows/ci.yml) |
+| Release notes | v1 scope, adoption summary, verification, and known limits | [v1.md](docs/release-notes/v1.md) |
 
 ### Fastlane lanes
 
@@ -174,10 +175,12 @@ mobile-ci-cd-golden-path/
 ├── Taskfile.yml
 ├── docs/
 │   ├── onboarding.md
-│   └── adr/
-│       ├── 0001-macos-runners-strategy.md
-│       ├── 0002-code-signing-management.md
-│       └── 0003-reusable-workflows-over-yaml-copy.md
+│   ├── adr/
+│   │   ├── 0001-macos-runners-strategy.md
+│   │   ├── 0002-code-signing-management.md
+│   │   └── 0003-reusable-workflows-over-yaml-copy.md
+│   └── release-notes/
+│       └── v1.md
 ├── fastlane/
 │   ├── Fastfile
 │   ├── Appfile.example
