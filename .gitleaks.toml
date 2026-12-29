@@ -1,0 +1,16 @@
+# Extend the upstream Gitleaks ruleset with a narrow allowlist for deterministic
+# fixtures and local dependency/build output. Do not add production paths here
+# to silence a real finding: rotate the secret and add a baseline instead.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Low-entropy hygiene fixtures and generated dependency/build directories"
+paths = [
+  '''tests/fixtures/hygiene/''',
+  '''fastlane/vendor/''',
+  '''vendor/''',
+  '''build/''',
+  '''DerivedData/''',
+  '''\.bundle/''',
+]

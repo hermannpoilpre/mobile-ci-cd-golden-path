@@ -1,0 +1,3 @@
+# Safe fixture: all credentials are injected from the environment.
+keychain_password = ENV.fetch("KEYCHAIN_PASSWORD")
+match_password = ENV.fetch("MATCH_PASSWORD")

@@ -1,0 +1,26 @@
+# frozen_string_literal: true
+
+# Copy this file to `fastlane/Appfile` and replace the example identifiers.
+# Appfile only holds non-secret, app-specific metadata. Credentials belong in
+# environment variables or the GitHub Actions environment, never in this file.
+#
+# These are top-level declarations, not `for_platform` blocks: the Golden Path
+# lanes are top-level lanes, and `for_platform` only applies to platform-scoped
+# lanes. iOS and Android keys do not collide, so one Appfile serves both.
+#
+# Environment variables remain the source of truth for CI. The fallbacks keep
+# standard Fastlane actions usable when a developer edits this file locally.
+
+# Apple Developer Team ID (not a secret). Prefer APPLE_TEAM_ID in CI so forks
+# and dry-runs work without editing tracked files.
+team_id ENV.fetch("APPLE_TEAM_ID", "EXAMPLE_TEAM_ID")
+
+# App bundle identifier (not a secret).
+app_identifier ENV.fetch("IOS_BUNDLE_ID", "com.example.mobileapp")
+
+# Google Play application ID (not a secret). The Golden Path rejects the
+# example value rather than uploading under the wrong package.
+package_name ENV.fetch("ANDROID_PACKAGE_NAME", "com.example.mobileapp")
+
+# Deliberately no `json_key_file`: the Play service-account JSON is injected
+# as secret data at release time by the Fastfile.

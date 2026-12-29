@@ -1,0 +1,2 @@
+# Deliberately unsafe fixture: hardcoded signing secret.
+keychain_password: "REDACTED_DEMO"

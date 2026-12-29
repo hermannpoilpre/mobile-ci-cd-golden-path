@@ -1,0 +1,386 @@
+# frozen_string_literal: true
+
+# Golden Path Fastfile
+#
+# Contracts with the reusable workflows and local Taskfile:
+#   - CI lanes:      ci_test, ci_build        (accept platform:ios|android)
+#   - Release lanes: beta_ios, beta_android   (accept version:<semver>)
+#   - Every lane accepts dry_run:true or DRY_RUN=true and then performs no
+#     build, signing, network, or store operation.
+#
+# All credentials come from environment variables. No certificate, keystore,
+# provisioning profile, API key, or store password is read from the repository.
+
+require "json"
+require "securerandom"
+require "shellwords"
+
+module GoldenPath
+  PLATFORMS = %w[ios android].freeze
+
+  module_function
+
+  def env(name, default = nil)
+    value = ENV[name]
+    return value unless value.nil? || value.empty?
+
+    default
+  end
+
+  def required_env!(*names)
+    missing = names.select { |name| env(name).nil? }
+    return if missing.empty?
+
+    UI.user_error!("Missing required environment variable(s): #{missing.join(', ')}")
+  end
+
+  def dry_run?(options)
+    [options[:dry_run], options["dry_run"], ENV["DRY_RUN"]].any? do |value|
+      value == true || value.to_s.downcase == "true"
+    end
+  end
+
+  def platform!(options)
+    platform = (options[:platform] || env("MOBILE_PLATFORM") || "android").to_s.downcase
+    return platform if PLATFORMS.include?(platform)
+
+    UI.user_error!("Unsupported platform '#{platform}'. Use one of: #{PLATFORMS.join(', ')}")
+  end
+
+  def release_version!(options)
+    version = (options[:version] || env("RELEASE_VERSION")).to_s.strip
+    if version.empty?
+      UI.user_error!("Pass version:<semver> or set RELEASE_VERSION (semantic-release does this in CI)")
+    end
+    unless version.match?(/\A\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?\z/)
+      UI.user_error!("Invalid release version '#{version}'. Expected SemVer such as 1.4.0")
+    end
+
+    version
+  end
+
+  def ios_project_args
+    scheme = required_env!("IOS_SCHEME")
+    workspace = env("IOS_WORKSPACE")
+    project = env("IOS_PROJECT")
+
+    if workspace.nil? && project.nil?
+      UI.user_error!("Set IOS_WORKSPACE or IOS_PROJECT (for example in repository variables)")
+    end
+    if workspace && project
+      UI.user_error!("Set only one of IOS_WORKSPACE or IOS_PROJECT, not both")
+    end
+
+    args = { scheme: scheme }
+    args[:workspace] = workspace if workspace
+    args[:project] = project if project
+    args
+  end
+
+  def android_project_dir
+    env("ANDROID_PROJECT_DIR", ".")
+  end
+
+  # Maps SemVer to a stable, monotonically increasing Play versionCode:
+  # 1.4.2 -> 1_004_002. Override with ANDROID_VERSION_CODE when needed.
+  def android_version_code(version)
+    explicit = env("ANDROID_VERSION_CODE")
+    return Integer(explicit, 10) if explicit
+
+    match = version.match(/\A(\d+)\.(\d+)\.(\d+)/)
+    UI.user_error!("Cannot derive Android versionCode from '#{version}'") unless match
+
+    major, minor, patch = match.captures.map(&:to_i)
+    if major >= 2_000 || minor >= 1_000 || patch >= 1_000
+      UI.user_error!("Cannot encode '#{version}' as an Android versionCode; set ANDROID_VERSION_CODE")
+    end
+
+    (major * 1_000_000) + (minor * 1_000) + patch
+  end
+
+  def log_dry_run(lane, platform, details)
+    UI.important("[dry-run] #{lane} (#{platform}) - no build, signing, upload, or store credentials required")
+    details.each { |detail| UI.message("  would: #{detail}") }
+  end
+end
+
+before_all do |lane|
+  mode = ENV["DRY_RUN"].to_s.downcase == "true" ? "dry-run" : "live"
+  UI.header("Golden Path :: #{lane} :: #{mode}")
+end
+
+desc "Run unit tests (platform:ios|android; supports dry_run:true)"
+lane :ci_test do |options|
+  platform = GoldenPath.platform!(options)
+  if GoldenPath.dry_run?(options)
+    details = platform == "ios" ? ["run Scan with IOS_SCHEME and IOS_WORKSPACE/IOS_PROJECT"] : ["run Gradle testDebugUnitTest on the debug variant"]
+    GoldenPath.log_dry_run("ci_test", platform, details)
+    next
+  end
+
+  case platform
+  when "ios"
+    scan_args = GoldenPath.ios_project_args.merge(
+      clean: true,
+      code_coverage: true,
+      fail_build: true,
+      output_directory: GoldenPath.env("IOS_TEST_OUTPUT_DIR", "build/ios/tests")
+    )
+    destination = GoldenPath.env("IOS_DESTINATION")
+    scan_args[:destination] = destination if destination
+    scan(scan_args)
+  when "android"
+    gradle(
+      task: GoldenPath.env("ANDROID_TEST_TASK", "testDebugUnitTest"),
+      project_dir: GoldenPath.android_project_dir
+    )
+  end
+end
+
+desc "Build an unsigned debug artifact for fast PR verification (platform:ios|android; supports dry_run:true)"
+lane :ci_build do |options|
+  platform = GoldenPath.platform!(options)
+  if GoldenPath.dry_run?(options)
+    details = platform == "ios" ? ["build a simulator app without code signing"] : ["run Gradle assembleDebug"]
+    GoldenPath.log_dry_run("ci_build", platform, details)
+    next
+  end
+
+  case platform
+  when "ios"
+    build_app(
+      GoldenPath.ios_project_args.merge(
+        configuration: GoldenPath.env("IOS_DEBUG_CONFIGURATION", "Debug"),
+        destination: "generic/platform=iOS Simulator",
+        derived_data_path: GoldenPath.env("IOS_DERIVED_DATA_PATH", "build/ios/DerivedData"),
+        skip_codesigning: true,
+        skip_package_ipa: true,
+        # Simulator builds are not archives; gym must run `build`, not `archive`.
+        skip_archive: true,
+        clean: true
+      )
+    )
+  when "android"
+    gradle(
+      task: GoldenPath.env("ANDROID_BUILD_TASK", "assembleDebug"),
+      project_dir: GoldenPath.android_project_dir
+    )
+  end
+end
+
+desc "Build, sign, and upload an iOS beta to TestFlight (version:<semver>; supports dry_run:true)"
+lane :beta_ios do |options|
+  if GoldenPath.dry_run?(options)
+    preview = (options[:version] || GoldenPath.env("RELEASE_VERSION")).to_s
+    preview = "next semantic-release version" if preview.empty?
+    GoldenPath.log_dry_run(
+      "beta_ios",
+      "ios",
+      [
+        "create an ephemeral CI keychain",
+        "fetch App Store signing assets with sync_code_signing (readonly: true)",
+        "build and sign build #{preview} into build/ios/App.ipa",
+        "upload to TestFlight and distribute to internal testers (external only when TESTFLIGHT_DISTRIBUTE_EXTERNAL=true and TESTFLIGHT_GROUPS is set)"
+      ]
+    )
+    next
+  end
+
+  version = GoldenPath.release_version!(options)
+  GoldenPath.required_env!(
+    "ASC_KEY_ID", "ASC_ISSUER_ID", "ASC_KEY_CONTENT",
+    "MATCH_GIT_URL", "MATCH_PASSWORD",
+    "IOS_SCHEME", "IOS_BUNDLE_ID", "APPLE_TEAM_ID"
+  )
+  # Validate the project shape before creating a keychain or contacting Match.
+  project_args = GoldenPath.ios_project_args
+
+  build_number = GoldenPath.env(
+    "IOS_BUILD_NUMBER",
+    GoldenPath.env("GITHUB_RUN_NUMBER", Time.now.utc.strftime("%Y%m%d%H%M"))
+  )
+  output_directory = GoldenPath.env("IOS_OUTPUT_DIRECTORY", "build/ios")
+  output_name = GoldenPath.env("IOS_OUTPUT_NAME", "App.ipa")
+  bundle_id = GoldenPath.env("IOS_BUNDLE_ID")
+  team_id = GoldenPath.env("APPLE_TEAM_ID")
+  # Match names appstore profiles "match AppStore <bundle id>" by default.
+  # Override when the Match repository uses a custom profile name. The profile
+  # file is never checked in; Match installs it into the ephemeral keychain.
+  profile_specifier = GoldenPath.env(
+    "IOS_PROVISIONING_PROFILE_SPECIFIER",
+    "match AppStore #{bundle_id}"
+  )
+
+  distribute_external = GoldenPath.env("TESTFLIGHT_DISTRIBUTE_EXTERNAL", "false") == "true"
+  skip_waiting = GoldenPath.env("TESTFLIGHT_SKIP_WAITING", "false") == "true"
+  groups = GoldenPath.env("TESTFLIGHT_GROUPS").to_s.split(",").map(&:strip).reject(&:empty?)
+  if distribute_external && groups.empty?
+    UI.user_error!("TESTFLIGHT_DISTRIBUTE_EXTERNAL=true requires TESTFLIGHT_GROUPS (comma-separated TestFlight group names or IDs)")
+  end
+  if distribute_external && skip_waiting
+    UI.user_error!("TESTFLIGHT_SKIP_WAITING=true cannot be combined with TESTFLIGHT_DISTRIBUTE_EXTERNAL=true because external builds cannot be distributed while processing")
+  end
+
+  # Strip surrounding whitespace so PEM detection works with pasted secrets.
+  key_content = GoldenPath.env("ASC_KEY_CONTENT").strip
+  api_key = app_store_connect_api_key(
+    key_id: GoldenPath.env("ASC_KEY_ID"),
+    issuer_id: GoldenPath.env("ASC_ISSUER_ID"),
+    key_content: key_content,
+    # Accept either the raw .p8 content or a single-line base64 encoding.
+    is_key_content_base64: !key_content.start_with?("-----BEGIN"),
+    duration: 1200,
+    in_house: false
+  )
+
+  keychain_name = "golden-path-#{GoldenPath.env('GITHUB_RUN_ID', Process.pid)}-#{SecureRandom.hex(4)}.keychain"
+  keychain_password = SecureRandom.hex(32)
+
+  match_args = {
+    # Match accepts `appstore`, not the gym export spelling `app-store`.
+    type: "appstore",
+    platform: "ios",
+    app_identifier: bundle_id,
+    readonly: true,
+    git_url: GoldenPath.env("MATCH_GIT_URL"),
+    git_branch: GoldenPath.env("MATCH_GIT_BRANCH", "main"),
+    api_key: api_key,
+    keychain_name: keychain_name,
+    keychain_password: keychain_password
+  }
+  basic_authorization = GoldenPath.env("MATCH_GIT_BASIC_AUTHORIZATION")
+  match_args[:git_basic_authorization] = basic_authorization if basic_authorization
+
+  keychain_created = false
+  begin
+    create_keychain(
+      name: keychain_name,
+      password: keychain_password,
+      default_keychain: false,
+      unlock: true,
+      timeout: 3600,
+      lock_when_sleeps: true,
+      add_to_search_list: true
+    )
+    keychain_created = true
+
+    sync_code_signing(match_args)
+
+    build_app(
+      project_args.merge(
+        configuration: GoldenPath.env("IOS_RELEASE_CONFIGURATION", "Release"),
+        export_method: GoldenPath.env("IOS_EXPORT_METHOD", "app-store"),
+        output_directory: output_directory,
+        output_name: output_name,
+        export_team_id: team_id,
+        export_options: {
+          provisioningProfiles: { bundle_id => profile_specifier },
+          signingStyle: "manual"
+        },
+        clean: true,
+        # Stamp the semantic version and signing identity at build time. The
+        # Xcode project does not need to embed a profile name, and the pipeline
+        # never commits version bumps or signing material back to the repository.
+        xcargs: [
+          "MARKETING_VERSION=#{Shellwords.escape(version)}",
+          "CURRENT_PROJECT_VERSION=#{Shellwords.escape(build_number)}",
+          "DEVELOPMENT_TEAM=#{Shellwords.escape(team_id)}",
+          "CODE_SIGN_STYLE=Manual",
+          "PROVISIONING_PROFILE_SPECIFIER=#{Shellwords.escape(profile_specifier)}"
+        ].join(" ")
+      )
+    )
+
+    ipa_path = lane_context[SharedValues::IPA_OUTPUT_PATH] || File.join(output_directory, output_name)
+    pilot_args = {
+      api_key: api_key,
+      ipa: ipa_path,
+      changelog: GoldenPath.env("RELEASE_NOTES", "Automated beta release #{version}"),
+      # Waiting for processing and distributing is the default. Setting
+      # TESTFLIGHT_SKIP_WAITING=true turns the lane into upload-only so a
+      # slower processing step does not consume runner minutes.
+      skip_waiting_for_build_processing: skip_waiting,
+      distribute_external: distribute_external
+    }
+    pilot_args[:groups] = groups unless groups.empty?
+
+    upload_to_testflight(pilot_args)
+  ensure
+    delete_keychain(name: keychain_name) if keychain_created
+  end
+end
+
+desc "Build, sign, and upload an Android beta to the Play internal track (version:<semver>; supports dry_run:true)"
+lane :beta_android do |options|
+  if GoldenPath.dry_run?(options)
+    preview = (options[:version] || GoldenPath.env("RELEASE_VERSION")).to_s
+    preview = "next semantic-release version" if preview.empty?
+    GoldenPath.log_dry_run(
+      "beta_android",
+      "android",
+      [
+        "run Gradle bundleRelease with versionName/versionCode properties",
+        "sign with ANDROID_KEYSTORE_PATH (materialized from a secret by CI)",
+        "upload the signed AAB to Google Play track 'internal'"
+      ]
+    )
+    next
+  end
+
+  version = GoldenPath.release_version!(options)
+  GoldenPath.required_env!(
+    "GOOGLE_PLAY_JSON_KEY",
+    "ANDROID_KEYSTORE_PATH", "ANDROID_KEYSTORE_PASSWORD", "ANDROID_KEY_ALIAS", "ANDROID_KEY_PASSWORD"
+  )
+
+  raw_play_key = GoldenPath.env("GOOGLE_PLAY_JSON_KEY").strip
+  play_json_key = if raw_play_key.start_with?("{")
+    raw_play_key
+  else
+    begin
+      raw_play_key.unpack1("m0")
+    rescue ArgumentError
+      UI.user_error!("GOOGLE_PLAY_JSON_KEY must be raw JSON or base64-encoded JSON")
+    end
+  end
+  begin
+    JSON.parse(play_json_key)
+  rescue JSON::ParserError
+    UI.user_error!("GOOGLE_PLAY_JSON_KEY must contain the raw JSON of the Play service account key file, or its base64 encoding")
+  end
+
+  package = GoldenPath.env("ANDROID_PACKAGE_NAME")
+  if package.nil?
+    package = CredentialsManager::AppfileConfig.try_fetch_value(:package_name)
+  end
+  if package.nil? || package.to_s.empty? || package == "com.example.mobileapp"
+    UI.user_error!("Set ANDROID_PACKAGE_NAME or replace the example package_name in fastlane/Appfile")
+  end
+
+  project_dir = GoldenPath.android_project_dir
+  gradle(
+    task: GoldenPath.env("ANDROID_RELEASE_TASK", "bundleRelease"),
+    project_dir: project_dir,
+    properties: {
+      "versionName" => version,
+      "versionCode" => GoldenPath.android_version_code(version).to_s
+    }
+  )
+
+  aab_path = lane_context[SharedValues::GRADLE_AAB_OUTPUT_PATH] ||
+             File.join(project_dir, "app/build/outputs/bundle/release/app-release.aab")
+  unless File.exist?(aab_path)
+    UI.user_error!("Signed AAB not found at #{aab_path}. Check ANDROID_PROJECT_DIR and ANDROID_RELEASE_TASK.")
+  end
+
+  upload_to_play_store(
+    package_name: package,
+    json_key_data: play_json_key,
+    aab: aab_path,
+    track: GoldenPath.env("ANDROID_TRACK", "internal"),
+    release_status: GoldenPath.env("ANDROID_RELEASE_STATUS", "completed"),
+    skip_upload_metadata: true,
+    skip_upload_images: true,
+    skip_upload_screenshots: true
+  )
+end

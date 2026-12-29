@@ -1,0 +1,43 @@
+# Local tooling
+.bundle/
+vendor/bundle/
+fastlane/vendor/
+fastlane/report.xml
+fastlane/Preview.html
+fastlane/screenshots/**/*.png
+fastlane/test_output/
+fastlane/README.md
+
+# Build output
+build/
+DerivedData/
+*.ipa
+*.dSYM.zip
+*.dSYM
+*.apk
+*.aab
+
+# Signing and store credentials: never commit these
+*.p12
+*.pfx
+*.cer
+*.mobileprovision
+*.provisionprofile
+*.keystore
+*.jks
+key.properties
+keystore.properties
+play-store-key.json
+*.p8
+*.pem
+fastlane/.env
+fastlane/.env.*
+.env
+.env.*
+!.env.example
+
+# Local editor / OS noise
+.DS_Store
+.idea/
+.vscode/
+*.swp

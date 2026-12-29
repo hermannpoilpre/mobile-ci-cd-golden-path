@@ -1,0 +1,299 @@
+name: Reusable Mobile PR Checks
+
+on:
+  workflow_call:
+    inputs:
+      platform:
+        description: "Mobile platform: android, ios, or flutter"
+        required: false
+        type: string
+        default: android
+      working-directory:
+        description: "Directory containing the mobile project or monorepo app"
+        required: false
+        type: string
+        default: "."
+      lint-command:
+        description: "Override the lint command (runs in working-directory)"
+        required: false
+        type: string
+        default: ""
+      test-command:
+        description: "Override the test command (runs in working-directory)"
+        required: false
+        type: string
+        default: ""
+      build-command:
+        description: "Override the build command (runs in working-directory)"
+        required: false
+        type: string
+        default: ""
+      run-hygiene:
+        description: "Run the mobile hygiene guardrail script"
+        required: false
+        type: boolean
+        default: true
+      hygiene-script:
+        description: "Path to check-mobile-hygiene.sh, relative to the repository root"
+        required: false
+        type: string
+        default: scripts/check-mobile-hygiene.sh
+      gitleaks-config:
+        description: "Optional Gitleaks config path, relative to the repository root"
+        required: false
+        type: string
+        default: ""
+      java-version:
+        description: "Java version for Android and Flutter jobs"
+        required: false
+        type: string
+        default: "21"
+      ruby-version:
+        description: "Ruby version for Fastlane"
+        required: false
+        type: string
+        default: "4.1.0"
+      flutter-version:
+        description: "Flutter SDK version (stable channel)"
+        required: false
+        type: string
+        default: "3.50.4"
+      ios-pod-install:
+        description: "Run pod install when an iOS project contains a Podfile"
+        required: false
+        type: boolean
+        default: true
+      ubuntu-runner:
+        description: "Runner label used for Linux jobs"
+        required: false
+        type: string
+        default: ubuntu-24.04
+      macos-runner:
+        description: "Runner label used for iOS jobs"
+        required: false
+        type: string
+        default: macos-26
+    secrets:
+      GITLEAKS_LICENSE:
+        description: "Optional Gitleaks license (required only for organizations)"
+        required: false
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  security:
+    name: Security gates
+    runs-on: ${{ inputs.ubuntu-runner }}
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Secret scanning (Gitleaks)
+        if: inputs.gitleaks-config == ''
+        uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_LICENSE: ${{ secrets.GITLEAKS_LICENSE }}
+          GITLEAKS_VERSION: "8.30.1"
+          GITLEAKS_ENABLE_COMMENTS: "false"
+          GITLEAKS_ENABLE_UPLOAD_ARTIFACT: "false"
+
+      - name: Secret scanning with custom config (Gitleaks)
+        if: inputs.gitleaks-config != ''
+        uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_LICENSE: ${{ secrets.GITLEAKS_LICENSE }}
+          GITLEAKS_VERSION: "8.30.1"
+          GITLEAKS_CONFIG: ${{ inputs.gitleaks-config }}
+          GITLEAKS_ENABLE_COMMENTS: "false"
+          GITLEAKS_ENABLE_UPLOAD_ARTIFACT: "false"
+
+      - name: Dependency vulnerability scan (Trivy)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: v0.77.0
+          scan-type: fs
+          scan-ref: ${{ inputs.working-directory }}
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: 1
+          format: table
+          hide-progress: true
+
+      - name: Mobile hygiene checks
+        if: inputs.run-hygiene
+        env:
+          WORKING_DIRECTORY: ${{ inputs.working-directory }}
+          HYGIENE_SCRIPT: ${{ inputs.hygiene-script }}
+        run: |
+          set -euo pipefail
+          if [[ ! -f "$HYGIENE_SCRIPT" ]]; then
+            echo "::error::Hygiene script '$HYGIENE_SCRIPT' was not found. Copy scripts/check-mobile-hygiene.sh into your repository or disable run-hygiene." >&2
+            exit 1
+          fi
+          bash "$HYGIENE_SCRIPT" "$WORKING_DIRECTORY"
+
+  mobile:
+    name: Mobile verification (${{ inputs.platform }})
+    runs-on: ${{ inputs.platform == 'ios' && inputs.macos-runner || inputs.ubuntu-runner }}
+    timeout-minutes: 60
+    env:
+      PLATFORM: ${{ inputs.platform }}
+      BUNDLE_GEMFILE: ${{ github.workspace }}/${{ inputs.working-directory }}/fastlane/Gemfile
+      FASTLANE_SKIP_UPDATE_CHECK: "1"
+      FASTLANE_HIDE_CHANGELOG: "1"
+      FASTLANE_DISABLE_COLORS: "1"
+      APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+      IOS_BUNDLE_ID: ${{ vars.IOS_BUNDLE_ID }}
+      IOS_SCHEME: ${{ vars.IOS_SCHEME }}
+      IOS_WORKSPACE: ${{ vars.IOS_WORKSPACE }}
+      IOS_PROJECT: ${{ vars.IOS_PROJECT }}
+      IOS_DESTINATION: ${{ vars.IOS_DESTINATION }}
+      ANDROID_PROJECT_DIR: ${{ vars.ANDROID_PROJECT_DIR }}
+      ANDROID_TEST_TASK: ${{ vars.ANDROID_TEST_TASK }}
+      ANDROID_BUILD_TASK: ${{ vars.ANDROID_BUILD_TASK }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Validate configuration
+        env:
+          WORKING_DIRECTORY: ${{ inputs.working-directory }}
+        run: |
+          set -euo pipefail
+          case "$PLATFORM" in
+            android|ios|flutter) ;;
+            *)
+              echo "::error::Unsupported platform '$PLATFORM'. Expected android, ios, or flutter." >&2
+              exit 1
+              ;;
+          esac
+          if [[ ! -d "$WORKING_DIRECTORY" ]]; then
+            echo "::error::working-directory '$WORKING_DIRECTORY' does not exist." >&2
+            exit 1
+          fi
+          if [[ "$PLATFORM" != "flutter" ]]; then
+            for required_file in fastlane/Gemfile fastlane/Fastfile; do
+              if [[ ! -f "$WORKING_DIRECTORY/$required_file" ]]; then
+                echo "::error::$required_file is required by the Golden Path. Copy the fastlane/ directory into your repository." >&2
+                exit 1
+              fi
+            done
+          fi
+          if [[ "$PLATFORM" == "ios" && ! -f "$WORKING_DIRECTORY/fastlane/Appfile" ]]; then
+            echo "::error::fastlane/Appfile is required for iOS. Copy fastlane/Appfile.example to fastlane/Appfile." >&2
+            exit 1
+          fi
+
+      - name: Cache iOS dependencies
+        if: inputs.platform == 'ios'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/Library/Caches/CocoaPods
+            ~/Library/Caches/org.swift.swiftpm
+          key: ${{ runner.os }}-ios-${{ hashFiles(format('{0}/**/Podfile.lock', inputs.working-directory), format('{0}/**/Package.resolved', inputs.working-directory)) }}
+          restore-keys: |
+            ${{ runner.os }}-ios-
+
+      - name: Install CocoaPods dependencies
+        if: inputs.platform == 'ios' && inputs.ios-pod-install
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          set -euo pipefail
+          if [[ -f Podfile ]]; then
+            pod install
+          else
+            echo "No Podfile found; skipping CocoaPods installation."
+          fi
+
+      - name: Set up Java
+        if: inputs.platform == 'android' || inputs.platform == 'flutter'
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: ${{ inputs.java-version }}
+
+      - name: Set up Gradle
+        if: inputs.platform == 'android'
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+
+      - name: Set up Flutter
+        if: inputs.platform == 'flutter'
+        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
+        with:
+          channel: stable
+          flutter-version: ${{ inputs.flutter-version }}
+          cache: true
+
+      - name: Set up Ruby and Fastlane
+        if: inputs.platform != 'flutter'
+        uses: ruby/setup-ruby@34b365e1e32b15356c6b9ac5c747c8bcfc9ffd5b # v1.353.0
+        with:
+          ruby-version: ${{ inputs.ruby-version }}
+          working-directory: ${{ inputs.working-directory }}/fastlane
+          bundler-cache: true
+
+      - name: Lint
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          LINT_COMMAND: ${{ inputs.lint-command }}
+        run: |
+          set -euo pipefail
+          case "$PLATFORM" in
+            android) default_command="./gradlew lintDebug" ;;
+            ios) default_command="swiftformat --lint ." ;;
+            flutter) default_command="flutter analyze" ;;
+            *)
+              echo "::error::Unsupported platform '$PLATFORM'." >&2
+              exit 1
+              ;;
+          esac
+          command_to_run="${LINT_COMMAND:-$default_command}"
+          printf '+ %s\n' "$command_to_run"
+          bash -c "$command_to_run"
+
+      - name: Test
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          TEST_COMMAND: ${{ inputs.test-command }}
+        run: |
+          set -euo pipefail
+          case "$PLATFORM" in
+            android) default_command="bundle exec fastlane ci_test platform:android" ;;
+            ios) default_command="bundle exec fastlane ci_test platform:ios" ;;
+            flutter) default_command="flutter test" ;;
+            *)
+              echo "::error::Unsupported platform '$PLATFORM'." >&2
+              exit 1
+              ;;
+          esac
+          command_to_run="${TEST_COMMAND:-$default_command}"
+          printf '+ %s\n' "$command_to_run"
+          bash -c "$command_to_run"
+
+      - name: Build
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          BUILD_COMMAND: ${{ inputs.build-command }}
+        run: |
+          set -euo pipefail
+          case "$PLATFORM" in
+            android) default_command="bundle exec fastlane ci_build platform:android" ;;
+            ios) default_command="bundle exec fastlane ci_build platform:ios" ;;
+            flutter) default_command="flutter build apk --debug" ;;
+            *)
+              echo "::error::Unsupported platform '$PLATFORM'." >&2
+              exit 1
+              ;;
+          esac
+          command_to_run="${BUILD_COMMAND:-$default_command}"
+          printf '+ %s\n' "$command_to_run"
+          bash -c "$command_to_run"

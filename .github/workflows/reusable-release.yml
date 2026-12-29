@@ -1,0 +1,293 @@
+name: Reusable Mobile Release
+
+on:
+  workflow_call:
+    inputs:
+      platform:
+        description: "Release platform: ios or android"
+        required: false
+        type: string
+        default: android
+      working-directory:
+        description: "Directory containing the mobile project or monorepo app"
+        required: false
+        type: string
+        default: "."
+      environment:
+        description: "GitHub environment that scopes release secrets and approvals"
+        required: false
+        type: string
+        default: production
+      dry-run:
+        description: "Plan the release and exercise Fastlane without signing or uploading (recommended default)"
+        required: false
+        type: boolean
+        default: true
+      upload-artifacts:
+        description: "Upload the signed IPA/AAB as a workflow artifact on live releases"
+        required: false
+        type: boolean
+        default: true
+      node-version:
+        description: "Node.js version for semantic-release"
+        required: false
+        type: string
+        default: "26.15.1"
+      ruby-version:
+        description: "Ruby version for Fastlane"
+        required: false
+        type: string
+        default: "4.1.0"
+      java-version:
+        description: "Java version for Android release builds"
+        required: false
+        type: string
+        default: "21"
+      semantic-release-version:
+        description: "semantic-release version installed by the action"
+        required: false
+        type: string
+        default: "26.0.3"
+      ios-pod-install:
+        description: "Run pod install when an iOS project contains a Podfile"
+        required: false
+        type: boolean
+        default: true
+      ubuntu-runner:
+        description: "Runner label used for Android releases"
+        required: false
+        type: string
+        default: ubuntu-24.04
+      macos-runner:
+        description: "Runner label used for iOS releases"
+        required: false
+        type: string
+        default: macos-26
+    outputs:
+      released:
+        description: "True only when a live release was published (always false in dry-run mode)"
+        value: ${{ jobs.release.outputs.released }}
+      version:
+        description: "Version computed by semantic-release, or empty when there was no release"
+        value: ${{ jobs.release.outputs.version }}
+    secrets:
+      RELEASE_TOKEN:
+        description: "Optional PAT used to push tags and trigger downstream workflows"
+        required: false
+      ASC_KEY_ID:
+        description: "App Store Connect API key ID"
+        required: false
+      ASC_ISSUER_ID:
+        description: "App Store Connect API issuer ID"
+        required: false
+      ASC_KEY_CONTENT:
+        description: "App Store Connect .p8 key content (raw PEM or base64)"
+        required: false
+      MATCH_PASSWORD:
+        description: "Password that decrypts the Match certificates repository"
+        required: false
+      MATCH_GIT_BASIC_AUTHORIZATION:
+        description: "Optional basic auth header for a private Match repository"
+        required: false
+      ANDROID_KEYSTORE_BASE64:
+        description: "Base64-encoded release keystore (.jks)"
+        required: false
+      ANDROID_KEYSTORE_PASSWORD:
+        description: "Release keystore password"
+        required: false
+      ANDROID_KEY_ALIAS:
+        description: "Release key alias"
+        required: false
+      ANDROID_KEY_PASSWORD:
+        description: "Release key password"
+        required: false
+      GOOGLE_PLAY_JSON_KEY:
+        description: "Google Play service account key JSON (raw or base64-encoded; base64 recommended)"
+        required: false
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+
+jobs:
+  release:
+    name: Release (${{ inputs.platform }})
+    runs-on: ${{ inputs.platform == 'ios' && inputs.macos-runner || inputs.ubuntu-runner }}
+    environment: ${{ inputs.environment }}
+    timeout-minutes: 90
+    outputs:
+      released: ${{ !inputs.dry-run && steps.release.outputs.new_release_published == 'true' }}
+      version: ${{ steps.release.outputs.new_release_version }}
+    env:
+      CI: "true"
+      DRY_RUN: ${{ inputs.dry-run }}
+      RELEASE_PLATFORM: ${{ inputs.platform }}
+      FASTLANE_SKIP_UPDATE_CHECK: "1"
+      FASTLANE_HIDE_CHANGELOG: "1"
+      FASTLANE_DISABLE_COLORS: "1"
+      BUNDLE_GEMFILE: ${{ github.workspace }}/${{ inputs.working-directory }}/fastlane/Gemfile
+      MATCH_GIT_URL: ${{ vars.MATCH_GIT_URL }}
+      MATCH_GIT_BRANCH: ${{ vars.MATCH_GIT_BRANCH }}
+      APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+      IOS_BUNDLE_ID: ${{ vars.IOS_BUNDLE_ID }}
+      IOS_SCHEME: ${{ vars.IOS_SCHEME }}
+      IOS_WORKSPACE: ${{ vars.IOS_WORKSPACE }}
+      IOS_PROJECT: ${{ vars.IOS_PROJECT }}
+      IOS_EXPORT_METHOD: ${{ vars.IOS_EXPORT_METHOD }}
+      IOS_RELEASE_CONFIGURATION: ${{ vars.IOS_RELEASE_CONFIGURATION }}
+      IOS_PROVISIONING_PROFILE_SPECIFIER: ${{ vars.IOS_PROVISIONING_PROFILE_SPECIFIER }}
+      IOS_OUTPUT_DIRECTORY: ${{ vars.IOS_OUTPUT_DIRECTORY }}
+      IOS_OUTPUT_NAME: ${{ vars.IOS_OUTPUT_NAME }}
+      TESTFLIGHT_DISTRIBUTE_EXTERNAL: ${{ vars.TESTFLIGHT_DISTRIBUTE_EXTERNAL }}
+      TESTFLIGHT_SKIP_WAITING: ${{ vars.TESTFLIGHT_SKIP_WAITING }}
+      TESTFLIGHT_GROUPS: ${{ vars.TESTFLIGHT_GROUPS }}
+      ANDROID_PROJECT_DIR: ${{ vars.ANDROID_PROJECT_DIR }}
+      ANDROID_PACKAGE_NAME: ${{ vars.ANDROID_PACKAGE_NAME }}
+      ANDROID_RELEASE_TASK: ${{ vars.ANDROID_RELEASE_TASK }}
+      ANDROID_TRACK: ${{ vars.ANDROID_TRACK }}
+      ANDROID_RELEASE_STATUS: ${{ vars.ANDROID_RELEASE_STATUS }}
+      ANDROID_VERSION_CODE: ${{ vars.ANDROID_VERSION_CODE }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: Validate configuration
+        env:
+          WORKING_DIRECTORY: ${{ inputs.working-directory }}
+          ENVIRONMENT_NAME: ${{ inputs.environment }}
+        run: |
+          set -euo pipefail
+          case "$RELEASE_PLATFORM" in
+            ios|android) ;;
+            *)
+              echo "::error::Unsupported platform '$RELEASE_PLATFORM'. Expected ios or android." >&2
+              exit 1
+              ;;
+          esac
+          if [[ ! -d "$WORKING_DIRECTORY" ]]; then
+            echo "::error::working-directory '$WORKING_DIRECTORY' does not exist." >&2
+            exit 1
+          fi
+          if [[ -z "$ENVIRONMENT_NAME" ]]; then
+            echo "::error::environment must not be empty." >&2
+            exit 1
+          fi
+          for required_file in fastlane/Gemfile fastlane/Fastfile release.config.cjs; do
+            if [[ ! -f "$WORKING_DIRECTORY/$required_file" ]]; then
+              echo "::error::$required_file is required for the release Golden Path. See docs/onboarding.md." >&2
+              exit 1
+            fi
+          done
+          if [[ "$RELEASE_PLATFORM" == "ios" && ! -f "$WORKING_DIRECTORY/fastlane/Appfile" ]]; then
+            echo "::error::fastlane/Appfile is required for iOS releases. Copy fastlane/Appfile.example to fastlane/Appfile." >&2
+            exit 1
+          fi
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ inputs.node-version }}
+
+      - name: Cache iOS dependencies
+        if: inputs.platform == 'ios' && !inputs.dry-run
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/Library/Caches/CocoaPods
+            ~/Library/Caches/org.swift.swiftpm
+          key: ${{ runner.os }}-ios-${{ hashFiles(format('{0}/**/Podfile.lock', inputs.working-directory), format('{0}/**/Package.resolved', inputs.working-directory)) }}
+          restore-keys: |
+            ${{ runner.os }}-ios-
+
+      - name: Install CocoaPods dependencies
+        if: inputs.platform == 'ios' && !inputs.dry-run && inputs.ios-pod-install
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          set -euo pipefail
+          if [[ -f Podfile ]]; then
+            pod install
+          else
+            echo "No Podfile found; skipping CocoaPods installation."
+          fi
+
+      - name: Set up Java
+        if: inputs.platform == 'android' && !inputs.dry-run
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: ${{ inputs.java-version }}
+
+      - name: Set up Gradle
+        if: inputs.platform == 'android' && !inputs.dry-run
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+
+      - name: Set up Ruby and Fastlane
+        uses: ruby/setup-ruby@34b365e1e32b15356c6b9ac5c747c8bcfc9ffd5b # v1.353.0
+        with:
+          ruby-version: ${{ inputs.ruby-version }}
+          working-directory: ${{ inputs.working-directory }}/fastlane
+          bundler-cache: true
+
+      - name: Materialize Android signing keystore
+        if: inputs.platform == 'android' && !inputs.dry-run
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$ANDROID_KEYSTORE_BASE64" ]]; then
+            echo "::error::ANDROID_KEYSTORE_BASE64 is required for a live Android release." >&2
+            exit 1
+          fi
+          keystore_path="${RUNNER_TEMP}/release-keystore.jks"
+          umask 077
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$keystore_path"
+          chmod 600 "$keystore_path"
+          echo "ANDROID_KEYSTORE_PATH=$keystore_path" >> "$GITHUB_ENV"
+
+      - name: Semantic release, build, and store upload
+        id: release
+        uses: cycjimmy/semantic-release-action@ad51787758d9654d5a75150a89a6fa9b3ccef95e # v8.1.4
+        with:
+          semantic_version: ${{ inputs.semantic-release-version }}
+          extra_plugins: "@semantic-release/exec@8.0.1"
+          dry_run: ${{ inputs.dry-run }}
+          working_directory: ${{ inputs.working-directory }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
+          ASC_KEY_ID: ${{ !inputs.dry-run && secrets.ASC_KEY_ID || '' }}
+          ASC_ISSUER_ID: ${{ !inputs.dry-run && secrets.ASC_ISSUER_ID || '' }}
+          ASC_KEY_CONTENT: ${{ !inputs.dry-run && secrets.ASC_KEY_CONTENT || '' }}
+          MATCH_PASSWORD: ${{ !inputs.dry-run && secrets.MATCH_PASSWORD || '' }}
+          MATCH_GIT_BASIC_AUTHORIZATION: ${{ !inputs.dry-run && secrets.MATCH_GIT_BASIC_AUTHORIZATION || '' }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ !inputs.dry-run && secrets.ANDROID_KEYSTORE_PASSWORD || '' }}
+          ANDROID_KEY_ALIAS: ${{ !inputs.dry-run && secrets.ANDROID_KEY_ALIAS || '' }}
+          ANDROID_KEY_PASSWORD: ${{ !inputs.dry-run && secrets.ANDROID_KEY_PASSWORD || '' }}
+          GOOGLE_PLAY_JSON_KEY: ${{ !inputs.dry-run && secrets.GOOGLE_PLAY_JSON_KEY || '' }}
+
+      - name: Upload signed iOS artifact
+        if: ${{ !inputs.dry-run && inputs.platform == 'ios' && inputs.upload-artifacts && steps.release.outputs.new_release_published == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: golden-path-ios-${{ steps.release.outputs.new_release_version }}
+          path: ${{ inputs.working-directory }}/${{ vars.IOS_OUTPUT_DIRECTORY || 'build/ios' }}/**/*.ipa
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload signed Android artifact
+        if: ${{ !inputs.dry-run && inputs.platform == 'android' && inputs.upload-artifacts && steps.release.outputs.new_release_published == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: golden-path-android-${{ steps.release.outputs.new_release_version }}
+          path: ${{ inputs.working-directory }}/**/build/outputs/bundle/release/*.aab
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Remove Android signing keystore
+        if: always() && inputs.platform == 'android' && !inputs.dry-run
+        run: |
+          set -euo pipefail
+          rm -f "${RUNNER_TEMP}/release-keystore.jks"

@@ -1,0 +1,125 @@
+name: Golden Path Self-Validation
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: golden-path-self-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  workflows:
+    name: Workflow lint (actionlint)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Lint workflows and caller templates
+        uses: raven-actions/actionlint@b2c081142d48083ced1b35912160cab58b91b816 # v2.3.0
+        with:
+          version: 1.7.12
+          files: ".github/workflows/*.yml,templates/*.yml"
+          shellcheck: true
+
+  secrets:
+    name: Secret scanning (Gitleaks)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Run Gitleaks
+        uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_LICENSE: ${{ secrets.GITLEAKS_LICENSE }}
+          GITLEAKS_VERSION: "8.30.1"
+          GITLEAKS_ENABLE_COMMENTS: "false"
+          GITLEAKS_ENABLE_UPLOAD_ARTIFACT: "false"
+
+  dependencies:
+    name: Dependency scan (Trivy)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Run Trivy filesystem scan
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: v0.77.0
+          scan-type: fs
+          scan-ref: .
+          skip-dirs: fastlane/vendor,vendor,build
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: 1
+          format: table
+          hide-progress: true
+
+  guardrails:
+    name: Golden Path guardrails
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      BUNDLE_GEMFILE: ${{ github.workspace }}/fastlane/Gemfile
+      FASTLANE_SKIP_UPDATE_CHECK: "1"
+      FASTLANE_HIDE_CHANGELOG: "1"
+      FASTLANE_DISABLE_COLORS: "1"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26.15.1"
+
+      - name: Set up Ruby and Fastlane
+        uses: ruby/setup-ruby@34b365e1e32b15356c6b9ac5c747c8bcfc9ffd5b # v1.353.0
+        with:
+          ruby-version: "4.1.0"
+          working-directory: fastlane
+          bundler-cache: true
+
+      - name: Validate release config syntax
+        run: node --check templates/release.config.cjs
+
+      - name: Validate shell scripts
+        run: |
+          set -euo pipefail
+          shellcheck scripts/*.sh
+          for script in scripts/*.sh; do
+            bash -n "$script"
+          done
+
+      - name: Test mobile hygiene guardrail
+        run: bash scripts/test-hygiene-fixtures.sh
+
+      - name: Check Fastlane contracts and dry runs
+        run: |
+          set -euo pipefail
+          ruby -c fastlane/Fastfile
+          ruby -c fastlane/Appfile.example
+          bundle exec fastlane lanes
+          bash scripts/test-fastlane-contract.sh
+          DRY_RUN=true bundle exec fastlane ci_test platform:ios dry_run:true
+          DRY_RUN=true bundle exec fastlane ci_test platform:android dry_run:true
+          DRY_RUN=true bundle exec fastlane ci_build platform:ios dry_run:true
+          DRY_RUN=true bundle exec fastlane ci_build platform:android dry_run:true
+          DRY_RUN=true bundle exec fastlane beta_ios version:1.4.0 dry_run:true
+          DRY_RUN=true bundle exec fastlane beta_android version:1.4.0 dry_run:true

@@ -1,0 +1,99 @@
+version: '3'
+
+vars:
+  RELEASE_DRY_RUN_VERSION: 1.4.0
+
+env:
+  BUNDLE_GEMFILE: fastlane/Gemfile
+  BUNDLE_PATH: vendor/bundle
+  FASTLANE_SKIP_UPDATE_CHECK: "1"
+  FASTLANE_HIDE_CHANGELOG: "1"
+  FASTLANE_DISABLE_COLORS: "1"
+
+tasks:
+  default:
+    desc: List available tasks
+    silent: true
+    cmds:
+      - task --list
+
+  setup:
+    desc: Install the pinned Fastlane bundle
+    cmds:
+      - bundle install --jobs 4 --retry 2
+
+  verify:
+    desc: Run all local checks, scans, and dry runs
+    cmds:
+      - task: lint:workflows
+      - task: lint:shell
+      - task: check:fastlane
+      - task: test:fastlane
+      - task: check:hygiene
+      - task: scan:secrets
+      - task: scan:deps
+      - task: ci:dry-run
+      - task: release:dry-run
+
+  lint:workflows:
+    desc: Lint workflows and caller templates with actionlint
+    cmds:
+      - actionlint
+      - actionlint templates/caller-pr.yml templates/caller-release.yml
+
+  lint:shell:
+    desc: Lint shell guardrails with ShellCheck
+    cmds:
+      - shellcheck scripts/*.sh
+
+  check:fastlane:
+    desc: Check Fastfile/Appfile syntax and load the lane list
+    cmds:
+      - ruby -c fastlane/Fastfile
+      - ruby -c fastlane/Appfile.example
+      - bundle exec fastlane lanes
+
+  test:fastlane:
+    desc: Verify Fastlane fails fast on bad input and missing credentials
+    cmds:
+      - bash scripts/test-fastlane-contract.sh
+
+  check:hygiene:
+    desc: Self-test the mobile hygiene guardrail against safe and unsafe fixtures
+    cmds:
+      - bash scripts/test-hygiene-fixtures.sh
+
+  scan:secrets:
+    desc: Scan the working tree for committed secrets with Gitleaks
+    cmds:
+      - gitleaks dir . --config .gitleaks.toml --redact --no-banner --exit-code 1
+
+  scan:deps:
+    desc: Scan dependency manifests/lockfiles for HIGH and CRITICAL vulnerabilities
+    cmds:
+      - >-
+        trivy fs
+        --scanners vuln
+        --severity HIGH,CRITICAL
+        --ignore-unfixed
+        --exit-code 1
+        --skip-dirs .git
+        --skip-dirs fastlane/vendor
+        --skip-dirs vendor
+        --skip-dirs build
+        --quiet
+        .
+
+  ci:dry-run:
+    desc: Exercise both CI lanes on both platforms without building
+    cmds:
+      - DRY_RUN=true bundle exec fastlane ci_test platform:ios dry_run:true
+      - DRY_RUN=true bundle exec fastlane ci_test platform:android dry_run:true
+      - DRY_RUN=true bundle exec fastlane ci_build platform:ios dry_run:true
+      - DRY_RUN=true bundle exec fastlane ci_build platform:android dry_run:true
+
+  release:dry-run:
+    desc: Exercise both release lanes without credentials or store uploads
+    cmds:
+      - DRY_RUN=true bundle exec fastlane beta_ios version:{{.RELEASE_DRY_RUN_VERSION}} dry_run:true
+      - DRY_RUN=true bundle exec fastlane beta_android version:{{.RELEASE_DRY_RUN_VERSION}} dry_run:true

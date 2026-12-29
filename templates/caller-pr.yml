@@ -1,0 +1,31 @@
+# Copy to .github/workflows/pr-checks.yml in your mobile repository.
+# Replace hermannpoilpre/mobile-ci-cd-golden-path with your fork/org path and
+# make sure the referenced Golden Path tag (v1) exists.
+name: Pull Request Checks
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: golden-path-pr-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  golden-path:
+    uses: hermannpoilpre/mobile-ci-cd-golden-path/.github/workflows/reusable-pr-checks.yml@v1
+    with:
+      platform: android
+      working-directory: .
+      run-hygiene: true
+      # Optional overrides:
+      # lint-command: ./gradlew lintDebug
+      # test-command: bundle exec fastlane ci_test platform:android
+      # build-command: bundle exec fastlane ci_build platform:android
+    secrets:
+      # Optional; required only for organization-owned repositories.
+      GITLEAKS_LICENSE: ${{ secrets.GITLEAKS_LICENSE }}

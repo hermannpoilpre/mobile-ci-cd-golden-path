@@ -1,0 +1,35 @@
+# Copy to .github/workflows/release.yml in your mobile repository.
+# Replace hermannpoilpre/mobile-ci-cd-golden-path with your fork/org path and
+# make sure the referenced Golden Path tag (v1) exists.
+#
+# dry-run is intentionally true by default: the workflow computes the next
+# semantic version and runs the Fastlane release lane in dry-run mode. Flip it
+# to false only after the production environment secrets are configured.
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: golden-path-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    uses: hermannpoilpre/mobile-ci-cd-golden-path/.github/workflows/reusable-release.yml@v1
+    with:
+      platform: ios
+      working-directory: .
+      environment: production
+      dry-run: true
+      # Optional:
+      # upload-artifacts: true
+      # ios-pod-install: true
+    secrets: inherit
